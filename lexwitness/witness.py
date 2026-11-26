@@ -43,7 +43,16 @@ PUBLIC_FAILURES = 3
 PROBE_DEADLINE_SECONDS = 5                 # total, including a server that drips its answer
 EXCHANGE_DEADLINE_SECONDS = 8
 MAX_PLANNED_PAUSE_SECONDS = 900
+MAX_MAINTENANCE_HOLD_SECONDS = 7200      # planned maintenance of a whole node (reboot, disk move), Eugen 26.11
 NODES = ('MAIN', 'BACKUP')
+def status_clock():
+    """BOOTTIME (counts suspension) for the relayed node status: a suspended witness must not relay an old status as
+    fresh (BACKUP review of d17285c3). The lease logic keeps its own clock."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+MAX_STATUS_HOLD_SECONDS = 120            # design 8.5: a relayed node status older than this is no longer reported
+MAX_STATUS_BYTES = 2048
 USER_AGENT = 'lexwitness/' + str(PROTOCOL)  # Cloudflare refuses the default Python-urllib agent (403)
 
 
@@ -88,8 +97,14 @@ class Witness:
         self.last_probe_at = None            # last probe attempt (success or failure)
         self.first_probe_due = now + probe_offset
         self.planned_pause = None            # {'node','boot','until'}: public failures not counted against it
+        self.maintenance_hold = None         # {'node','id','until'}: no lease for the other node until it ends
+        self.public_ready = None             # {'node','seen_at'}: the latest probe saw this node ready but closed (fenced)
+        self.on_hold_change = None           # callable(hold or None): persists the hold across witness restarts
+        self.used_hold_ids = []              # every hold id ever accepted (bounded): an id is never accepted twice
         self.next_probe = now + probe_offset
         self.report_seq = 0                  # increases with every report: a node refuses a replayed message
+        self.node_statuses = {}              # node -> {'status', 'received_at'}: the last status each node sent (8.5)
+        self.status_boots = {n: [] for n in NODES}  # status boots seen per node, oldest first; older ones stay refused
 
     # -- public path ------------------------------------------------------------------------------------------
     def observe(self, health, now):
@@ -97,11 +112,21 @@ class Witness:
         self.last_probe_at = now
         if isinstance(health, dict) and health.get('node') in NODES and health.get('serving') is True:
             self.public_node, self.public_seen_at, self.failures = health['node'], now, 0
+            self.public_ready = None         # serving: the normal rules apply
+        elif isinstance(health, dict) and health.get('node') in NODES and health.get('core_ready') is True \
+                and health.get('serving') is False:
+            # Stage 2 (design ha-takeover v0.4 §0.2): the node answers, its core is prepared, but it closed its own
+            # writes (fenced). For the lease it is still NOT serving (failures count as before, so the other node can
+            # take over if this lasts), but it may get its lease back while nobody else holds or serves.
+            self.public_ready = {'node': health['node'], 'seen_at': now}
+            self.failures += 1
         elif isinstance(health, dict) and 'node' not in health and health.get('ready') is True \
                 and health.get('admission_paused') is False:
             self.failures = 0                # a release without node identity: up, but never attributed to a node
+            self.public_ready = None
         else:
             self.failures += 1
+            self.public_ready = None         # only the latest probe counts: a failure ends a ready observation
         self.next_probe = now + (self.probe_interval if self.failures == 0 else PROBE_FAIL_SECONDS)
 
     def stale_after(self):
@@ -115,6 +140,11 @@ class Witness:
         reference = self.last_probe_at if self.last_probe_at is not None else self.first_probe_due
         return now is not None and now - reference > self.stale_after()
 
+    def ready_fresh(self, node, now):
+        """The LATEST probe, recent, saw this node answer with its core prepared but closed (fenced)."""
+        r = self.public_ready
+        return bool(r and r['node'] == node and now - r['seen_at'] <= self.probe_interval + 30)
+
     def public_fresh(self, now):
         """A recent successful probe that saw a node serving (a planned pause needs this, not just no failures)."""
         return self.failures == 0 and self.public_seen_at is not None and now - self.public_seen_at <= self.probe_interval + 30
@@ -122,16 +152,63 @@ class Witness:
     def serving(self, node, now=None):
         return self.public_node == node and not self.public_down(now)
 
-    def report(self, now):
+    def report(self, now, status_now=None):
+        clock = status_clock() if status_now is None else status_now       # ONE reading for the status age and the field
         live = self.lease if self.lease and self.lease['expires_at'] > now else None
         self.report_seq += 1
         return {'witness': self.id, 'witness_boot': self.boot, 'protocol': PROTOCOL, 'report_seq': self.report_seq,
                 'quarantine_left': max(0, round(self.started + QUARANTINE_SECONDS - now, 1)),
                 'public': {'node': self.public_node, 'failures': self.failures, 'down': self.public_down(now),
                            'seen_ago': None if self.public_seen_at is None else round(now - self.public_seen_at, 1)},
+                'public_ready': None if not self.public_ready else
+                                {'node': self.public_ready['node'], 'seen_ago': round(now - self.public_ready['seen_at'], 1)},
                 'planned_pause': None if not self.planned_pause or self.planned_pause['until'] <= now else
                                  {'node': self.planned_pause['node'], 'left': round(self.planned_pause['until'] - now, 1)},
-                'lease': live and {'node': live['node'], 'expires_in': round(live['expires_at'] - now, 1)}}
+                'maintenance_hold': None if not self.active_hold(now) else
+                                    {'node': self.maintenance_hold['node'], 'id': self.maintenance_hold['id'],
+                                     'left': round(self.maintenance_hold['until'] - now, 1)},
+                'lease': live and {'node': live['node'], 'expires_in': round(live['expires_at'] - now, 1)},
+                'node_status': self.node_status_report(clock),
+                # this witness's BOOTTIME when the report was made: lets a node bound how late the report arrived, against
+                # the fastest exchange it has seen with this witness (BACKUP review of 3f45dcf9)
+                'status_clock': round(clock, 3)}
+
+    # -- node status relay (design 8.2/8.5) --------------------------------------------------------------------
+    def record_status(self, status, from_node, now, transit=0.0):
+        """Keeps the status a node sent in its signed reply. `age` is the node's age at sending; `transit` (the
+        measured round trip of that exchange) is added, so the reply's way here is counted. A status of another node,
+        an older seq, the same seq again (a retransmission never makes it younger) or a retired boot is ignored.
+        Older witnesses do not have this method and simply ignore the field."""
+        if from_node not in NODES or not isinstance(status, dict) or status.get('node') != from_node \
+                or len(canonical(status)) > MAX_STATUS_BYTES:
+            return False
+        boot, seq, age = status.get('boot'), status.get('seq'), status.get('age')
+        if not isinstance(boot, str) or not 0 < len(boot) <= 64 or isinstance(seq, bool) or not isinstance(seq, int) \
+                or isinstance(age, bool) or not isinstance(age, (int, float)) or age < 0 \
+                or isinstance(transit, bool) or not isinstance(transit, (int, float)) or transit < 0:
+            return False
+        boots = self.status_boots[from_node]
+        if boot in boots and boot != boots[-1]:
+            return False                                                # a status from before a node reboot
+        held = self.node_statuses.get(from_node)
+        if held and held['status']['boot'] == boot and seq <= held['status']['seq']:
+            return False                                                # regressive or retransmitted
+        if boot not in boots:
+            boots.append(boot)
+        self.node_statuses[from_node] = {'status': dict(status, age=age + transit), 'received_at': now}
+        return True
+
+    def node_status_report(self, now):
+        """The last status of each node with its age grown by how long this witness held it; None without any."""
+        out = {}
+        for node, held in self.node_statuses.items():
+            holding = now - held['received_at']
+            if 0 <= holding <= MAX_STATUS_HOLD_SECONDS:
+                out[node] = dict(held['status'], age=round(held['status']['age'] + holding, 1))
+        return out or None
+
+    def active_hold(self, now):
+        return self.maintenance_hold if self.maintenance_hold and self.maintenance_hold['until'] > now else None
 
     # -- lease ------------------------------------------------------------------------------------------------
     def handle(self, intent, now):
@@ -169,9 +246,18 @@ class Witness:
             return refuse('witness-boot-quarantine')
         if held and not mine:
             return refuse('held-by-' + held['node'])
+        # A maintenance hold (26.11): while one node is in announced maintenance, the other never gets the lease; the
+        # node in maintenance gets it back on return even before it serves publicly again (it owns the hold, across
+        # its reboots), which ends the circle "no lease without serving, no serving without a lease" for that case.
+        hold = self.active_hold(now)
+        if hold and hold['node'] != node:
+            return refuse('maintenance-hold-' + hold['node'])
         paused = bool(self.planned_pause and self.planned_pause['node'] == node and self.planned_pause['boot'] == boot
-                      and self.planned_pause['until'] > now)
-        if self.public_down(now) and self.public_node == node and not paused:
+                      and self.planned_pause['until'] > now) or bool(hold and hold['node'] == node)
+        # A node the public path can no longer reach loses the lease (it expires); a node that answers ready but
+        # closed (it fenced itself after losing the majority) may take it back, since the checks above and below
+        # guarantee nobody else holds the lease or serves (BACKUP repro of v0.1: the circle lease <-> serving).
+        if self.public_down(now) and self.public_node == node and not paused and not self.ready_fresh(node, now):
             return refuse('not-serving-publicly')                       # the held lease is left to expire
         if not mine and self.serving(next(n for n in NODES if n != node), now):
             return refuse('other-node-serving')
@@ -182,7 +268,40 @@ class Witness:
         if self.public_fresh(now) and isinstance(pause, int) and not isinstance(pause, bool) \
                 and 0 <= pause <= MAX_PLANNED_PAUSE_SECONDS:
             self.planned_pause = {'node': node, 'boot': boot, 'until': now + pause} if pause else None
+        self._apply_hold(intent.get('maintenance_hold'), node, hold, now)
         return {**answer, 'granted': True, 'lease_seconds': LEASE_SECONDS}
+
+    def _apply_hold(self, request, node, hold, now):
+        """A hold request {'id', 'seconds'} from the lease holder (BACKUP review of 6b6a8518): the term is fixed when an id
+        is first accepted (repeats of the same id never extend it), a new hold starts only from a node seen serving right
+        now (like a pause), and seconds 0 from the same node ends its hold at any time, from any of its boots."""
+        if not isinstance(request, dict):
+            return
+        hold_id, seconds = request.get('id'), request.get('seconds')
+        if not (isinstance(hold_id, str) and 0 < len(hold_id) <= 64 and isinstance(seconds, int)
+                and not isinstance(seconds, bool) and 0 <= seconds <= MAX_MAINTENANCE_HOLD_SECONDS):
+            return
+        if seconds == 0:
+            if hold and hold['node'] == node and hold['id'] == hold_id:   # an old id never ends a newer hold
+                self._set_hold(None)
+        elif hold_id not in self.used_hold_ids and self.public_fresh(now) and self.serving(node, now):
+            # an id that was accepted once (running, ended or expired) never starts a hold again (BACKUP review of
+            # 1ef5a9df: the endpoint still forwards an expired id for a few seconds)
+            self._set_hold({'node': node, 'id': hold_id, 'until': now + seconds}, new_id=hold_id)
+
+    def _set_hold(self, hold, new_id=None):
+        """A new hold counts only once it is stored (BACKUP review of 1ef5a9df: kept in memory after a failed save, it
+        was confirmable but lost at the next restart). An end always applies in memory; a failed save of the end can
+        only leave a stale hold that expires at its term (never a takeover during maintenance)."""
+        used = (self.used_hold_ids + [new_id])[-64:] if new_id else self.used_hold_ids
+        if self.on_hold_change:
+            try:
+                self.on_hold_change(hold, used)
+            except OSError as error:
+                log(f'maintenance hold not stored: {error}')
+                if hold is not None:
+                    return
+        self.maintenance_hold, self.used_hold_ids = hold, used
 
 
 # -- transport ------------------------------------------------------------------------------------------------
@@ -317,6 +436,53 @@ def log(message):
     print(time.strftime('%Y-%m-%d %H:%M:%S ') + message, flush=True)
 
 
+class HoldStateError(Exception):
+    """The hold state file exists but cannot be trusted: the witness does not start (fail closed, BACKUP review of
+    1ef5a9df), so it counts as unavailable instead of silently forgetting a hold."""
+
+
+def attach_hold_store(witness, path, wall=time.time, mono=time.monotonic):
+    """Keeps the maintenance hold and the used hold ids across a witness restart. Stored in wall-clock time, reloaded
+    into the monotonic clock. Absent file, `null` hold or an expired hold = no hold; anything else unreadable raises
+    HoldStateError. Writes are fsynced (file, then directory) before the hold counts. Without a path: memory only."""
+    if not path:
+        return
+    target = Path(path)
+    if target.exists():
+        try:
+            value = json.loads(target.read_text())
+            if not isinstance(value, dict) or not isinstance(value.get('used', []), list):
+                raise ValueError('not a hold state object')
+            witness.used_hold_ids = [str(x) for x in value.get('used', [])][-64:]
+            hold = value.get('hold')
+            if hold is not None:
+                left = float(hold['until_unix']) - wall()
+                if hold.get('node') not in NODES or not isinstance(hold.get('id'), str):
+                    raise ValueError('invalid hold')
+                if 0 < left <= MAX_MAINTENANCE_HOLD_SECONDS:
+                    witness.maintenance_hold = {'node': hold['node'], 'id': hold['id'], 'until': mono() + left}
+                elif left > MAX_MAINTENANCE_HOLD_SECONDS:
+                    raise ValueError('hold term beyond the limit')
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise HoldStateError(f'{path}: {error}') from error
+
+    def save(hold, used):
+        body = {'used': used, 'hold': None if hold is None else {
+            'node': hold['node'], 'id': hold['id'], 'until_unix': wall() + (hold['until'] - mono())}}
+        tmp = Path(str(path) + '.tmp')
+        with open(tmp, 'w') as handle:
+            handle.write(json.dumps(body))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+        directory = os.open(str(target.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    witness.on_hold_change = save
+
+
 def run(config_path):
     """The probe and each node link run in their own thread, so a slow or unreachable node never delays the public
     probe or the other node (review BACKUP: a serial loop stretched the 10/15 s cadence to 44/48 s)."""
@@ -328,6 +494,7 @@ def run(config_path):
         sys.exit('configuration: id is required, and key_hex (64 hex characters) when node_endpoints are set')
     witness = Witness(config['id'], time.monotonic(), float(config.get('probe_offset_seconds', 0)),
                       probe_interval=float(config.get('probe_interval_seconds', PROBE_OK_SECONDS)))
+    attach_hold_store(witness, config.get('hold_state_path'))
     lock, wake = threading.Lock(), threading.Event()
     log('witness ' + witness.id + ' boot ' + witness.boot + ', probe every ' + str(witness.probe_interval) + ' s, '
         + (str(len(endpoints)) + ' node endpoint(s)' if endpoints else 'observe only (no node endpoints)'))
@@ -358,9 +525,13 @@ def run(config_path):
             try:
                 with lock:
                     report = witness.report(time.monotonic())
+                sent = status_clock()
                 reply = link.exchange({'report': report, 'answer': answer})
                 intent = reply.get('intent')
                 with lock:
+                    if isinstance(intent, dict) and reply.get('status') is not None:
+                        received = status_clock()
+                        witness.record_status(reply['status'], intent.get('node'), received, received - sent)
                     if reply.get('probe_now') is True:
                         witness.next_probe = min(witness.next_probe, time.monotonic())
                         wake.set()
