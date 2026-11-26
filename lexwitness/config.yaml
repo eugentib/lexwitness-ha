@@ -1,5 +1,5 @@
 name: LexAssistant martor
-version: "2.5.0"
+version: "2.5.1"
 slug: lexwitness
 description: Martor HA pentru LexAssistant - verifica adresa publica si tine permisul de PRIMARY (pe disc numai retinerea la mentenanta)
 url: https://github.com/eugentib/lexwitness-ha

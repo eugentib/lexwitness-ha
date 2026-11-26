@@ -45,6 +45,75 @@ EXCHANGE_DEADLINE_SECONDS = 8
 MAX_PLANNED_PAUSE_SECONDS = 900
 MAX_MAINTENANCE_HOLD_SECONDS = 7200      # planned maintenance of a whole node (reboot, disk move), Eugen 26.11
 NODES = ('MAIN', 'BACKUP')
+EARLY_MIN_GAP = 3.0                      # an early exchange never follows the link's previous one closer than this
+
+
+class LinkPacer:
+    """Phase alignment of the node links (variant C, Eugen 27.11): when a node's status arrives on one link, the links
+    to the OTHER node exchange early, so the status reaches it in about a second instead of up to a whole cycle; the
+    relayed age stays far below 30 s without a faster cadence. Bounded: an early exchange needs EARLY_MIN_GAP since
+    that link's last exchange and at most one early exchange per cycle per link, so two nodes can never ping-pong
+    (at worst a link exchanges twice per cycle; once aligned, the count is unchanged). Pacing uses the monotonic
+    clock; the relayed ages keep BOOTTIME."""
+
+    def __init__(self, cycle=None, min_gap=EARLY_MIN_GAP):
+        self.cycle, self.min_gap = CYCLE_SECONDS if cycle is None else cycle, min_gap
+        self.links = {}
+        self.lock = threading.Lock()
+
+    def register(self, endpoint):
+        with self.lock:
+            return self.links.setdefault(endpoint, {'node': None, 'last': None, 'last_early': None, 'busy': False,
+                                                    'event': threading.Event()})
+
+    def started(self, endpoint, now):
+        """Marks the exchange's start at dispatch: a link in flight is never woken (BACKUP review of c7150f17)."""
+        with self.lock:
+            link = self.links[endpoint]
+            link['last'], link['busy'] = now, True
+
+    def exchanged(self, endpoint, node, now, early=False):
+        with self.lock:
+            link = self.links[endpoint]
+            link['last'], link['busy'] = now, False
+            if node in NODES:
+                link['node'] = node
+            if early:
+                link['last_early'] = now
+
+    def _may_go_early(self, link, now):
+        return (not link['busy'] and link['last'] is not None and now - link['last'] >= self.min_gap
+                and (link['last_early'] is None or now - link['last_early'] >= self.cycle))
+
+    def new_status_from(self, node, now):
+        """Wakes the links to the other node that may exchange early; returns the endpoints woken."""
+        woken = []
+        with self.lock:
+            for endpoint, link in self.links.items():
+                if link['node'] is None or link['node'] == node or not self._may_go_early(link, now):
+                    continue
+                link['event'].set()
+                woken.append(endpoint)
+        return woken
+
+    def wait(self, endpoint, now_fn=time.monotonic):
+        """Sleeps until the link's next cycle or an early wake; True when woken early. The gap and the quota are
+        checked again when the wake is consumed; a wake that no longer qualifies is ignored."""
+        link = self.links[endpoint]
+        while True:
+            timeout = (link['last'] or now_fn()) + self.cycle - now_fn()
+            if timeout <= 0:
+                link['event'].clear()
+                return False
+            woke = link['event'].wait(timeout)
+            link['event'].clear()
+            if not woke:
+                return False
+            with self.lock:
+                if self._may_go_early(link, now_fn()):
+                    return True
+
+
 def status_clock():
     """BOOTTIME (counts suspension) for the relayed node status: a suspended witness must not relay an old status as
     fresh (BACKUP review of d17285c3). The lease logic keeps its own clock."""
@@ -518,10 +587,14 @@ def run(config_path):
                 log('public path: ' + ('DOWN' if state[2] else 'failing' if state[1] else 'up')
                     + ' (node ' + str(state[0]) + ', failures ' + str(failures) + ')')
 
+    pacer = LinkPacer()
+
     def link_loop(endpoint):
-        link, answer = NodeLink(endpoint, key), None
+        link, answer, early = NodeLink(endpoint, key), None, False
+        pacer.register(endpoint)
         while True:
-            started = time.monotonic()
+            node, started = None, time.monotonic()                    # the cycle counts from the exchange's start
+            pacer.started(endpoint, started)
             try:
                 with lock:
                     report = witness.report(time.monotonic())
@@ -529,17 +602,23 @@ def run(config_path):
                 reply = link.exchange({'report': report, 'answer': answer})
                 intent = reply.get('intent')
                 with lock:
+                    node = intent.get('node') if isinstance(intent, dict) else None
+                    fresh = False
                     if isinstance(intent, dict) and reply.get('status') is not None:
                         received = status_clock()
-                        witness.record_status(reply['status'], intent.get('node'), received, received - sent)
+                        fresh = witness.record_status(reply['status'], node, received, received - sent)
                     if reply.get('probe_now') is True:
                         witness.next_probe = min(witness.next_probe, time.monotonic())
                         wake.set()
                     answer = witness.handle(intent, time.monotonic()) if intent else None
+                pacer.exchanged(endpoint, node, started, early)
+                if fresh:
+                    pacer.new_status_from(node, time.monotonic())              # carry it to the other node now
             except Exception as error:                                  # the node is unreachable: retry next cycle
                 answer = None
+                pacer.exchanged(endpoint, None, started, early)
                 log('exchange failed with ' + endpoint + ': ' + type(error).__name__)
-            time.sleep(max(0.0, started + CYCLE_SECONDS - time.monotonic()))
+            early = pacer.wait(endpoint)
 
     threads = [threading.Thread(target=probe_loop, daemon=True)]
     threads += [threading.Thread(target=link_loop, args=(endpoint,), daemon=True) for endpoint in endpoints]
