@@ -34,8 +34,12 @@ import urllib.parse
 import urllib.request
 
 PROTOCOL = 2
-LEASE_SECONDS = 60
-QUARANTINE_SECONDS = LEASE_SECONDS + 15
+LEASE_SECONDS = 120                      # 60 until 2.6.0 (LexAssistant C2, 01.12): rides out a short network loss of a node
+# The longest lease any version of this witness has granted (2.6.0: 120 s). A restarted witness waits it out whatever
+# its own lease, so a later version with a shorter lease never votes for the other node while a lease granted before the
+# restart may still run (BACKUP review of C2: 2.5.1's 75 s quarantine after a 120 s grant). Never lower it.
+MAX_LEASE_EVER_SECONDS = 120
+QUARANTINE_SECONDS = max(LEASE_SECONDS, MAX_LEASE_EVER_SECONDS) + 15
 CYCLE_SECONDS = 15
 PROBE_OK_SECONDS = 60
 PROBE_FAIL_SECONDS = 10
